@@ -9,12 +9,13 @@ Frontends and scripts must never import individual pipeline components
 directly — everything flows through this service.
 """
 
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 import src.config as cfg
 from src.ingestion.arxiv_scraper import ArxivScraper
 from src.processing.standardizer import DocumentStandardizer
 from src.processing.chunker import StructuralChunker
+from src.embeddings.dgx_embedder import DGXEmbedder
 from src.embeddings.ollama_embedder import OllamaEmbedder
 from src.databases.vectorstore.chroma_store import ChromaStore
 from src.retrieval.retriever import Retriever
@@ -30,32 +31,52 @@ class RAGService:
     Central orchestrator for the AI Perception RAG pipeline.
 
     Initializes and wires together all pipeline components using values
-    from src/config.py. Exposes three public methods:
-
-      - ingest_papers()  — scrape → process → embed → store
-      - analyze_query()  — retrieve → generate structured JSON
-      - get_db_count()   — inspect vector store size
+    from src/config.py. Defaults to the official TH OWL DGX proxy stack
+    (`Qwen/embedding-8b` + `Qwen/Qwen3.8-27B`) connected strictly to the
+    manually curated benchmark vector store (`data/vector_store_exp10`),
+    keeping it completely isolated from `data/automated_ingestion_test/`.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        use_dgx: bool = True,
+        vector_store_dir: Optional[str] = None,
+    ) -> None:
         logger.info("Initializing RAGService...")
 
+        self.use_dgx = use_dgx and bool(cfg.DGX_API_KEY) and bool(cfg.EMBEDDER_RERANKER_API_KEY)
         self.scraper = ArxivScraper()
         self.standardizer = DocumentStandardizer()
         self.chunker = StructuralChunker(
             chunk_size=cfg.CHUNK_SIZE,
             chunk_overlap=cfg.CHUNK_OVERLAP,
         )
-        self.embedder = OllamaEmbedder(model_name=cfg.EMBED_MODEL)
+
+        if self.use_dgx:
+            self.active_embed_model = cfg.DGX_EMBED_MODEL
+            self.active_gen_model = cfg.DGX_GENERATOR_MODEL
+            self.active_vector_store_dir = str(vector_store_dir or cfg.VECTOR_STORE_EXP10_DIR)
+            self.embedder = DGXEmbedder(model_name=self.active_embed_model)
+            self.generator = GenerationPipeline(model_name=self.active_gen_model, use_dgx=True)
+        else:
+            self.active_embed_model = cfg.EMBED_MODEL
+            self.active_gen_model = cfg.GENERATOR_MODEL
+            self.active_vector_store_dir = str(vector_store_dir or cfg.VECTOR_STORE_DIR)
+            self.embedder = OllamaEmbedder(model_name=self.active_embed_model)
+            self.generator = GenerationPipeline(model_name=self.active_gen_model, use_dgx=False)
+
         self.vector_store = ChromaStore(
             embedder=self.embedder,
             collection_name=cfg.COLLECTION_NAME,
-            persist_dir=str(cfg.VECTOR_STORE_DIR),
+            persist_dir=self.active_vector_store_dir,
         )
         self.retriever = Retriever(vector_store=self.vector_store)
-        self.generator = GenerationPipeline(model_name=cfg.GENERATOR_MODEL)
 
-        logger.info("RAGService initialized successfully.")
+        logger.info(
+            f"RAGService initialized | backend={'DGX Proxy' if self.use_dgx else 'Ollama'} | "
+            f"embed='{self.active_embed_model}' | gen='{self.active_gen_model}' | "
+            f"db='{self.active_vector_store_dir}'"
+        )
 
     # ------------------------------------------------------------------
     # Ingestion

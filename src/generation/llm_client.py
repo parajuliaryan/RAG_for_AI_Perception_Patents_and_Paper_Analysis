@@ -1,18 +1,24 @@
 """
 GenerationPipeline — LLM client with structured output enforcement.
 
-Uses ChatOllama with .with_structured_output() bound to FinalOutputSchema
-so every response is a validated Pydantic model, never raw text.
+Supports both:
+  1. Official TH OWL DGX LLM Proxy (`Qwen/Qwen3.8-27B` via RateLimitedChatOpenAI,
+     with `enable_thinking=False` for deterministic JSON Schema structured output).
+  2. Legacy local/tunneled Ollama (`ChatOllama` with `.with_structured_output()`).
+
 Temperature is fixed at 0.0 for deterministic, hallucination-resistant extraction.
 """
 
-from typing import List, Dict, Any
+import json
+import re
+from typing import Any, Dict, List, Optional
 
 from langchain_ollama import ChatOllama
 
 import src.config as cfg
-from src.schemas.response import FinalOutputSchema
 from src.generation.prompts import build_extraction_prompt
+from src.schemas.response import FinalOutputSchema
+from src.utils.dgx_client import _strip_markdown_fences, build_dgx_chat_model
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -20,25 +26,50 @@ logger = get_logger(__name__)
 
 class GenerationPipeline:
     """
-    Wraps a local Ollama LLM and enforces Pydantic structured output.
-
-    Args:
-        model_name: Ollama model tag to use. Defaults to cfg.GENERATOR_MODEL.
+    Wraps the configured LLM (TH OWL DGX Proxy or Ollama) and enforces
+    Pydantic FinalOutputSchema structured output.
     """
 
-    def __init__(self, model_name: str = cfg.GENERATOR_MODEL) -> None:
-        logger.info(
-            f"Initializing GenerationPipeline | model='{model_name}' | host='{cfg.OLLAMA_HOST}'"
-        )
-        base_llm = ChatOllama(
-            model=model_name,
-            base_url=cfg.OLLAMA_HOST,
-            temperature=0.0,  # Deterministic extraction — no creativity needed
-            num_ctx=16384,    # Required so 15 full 2500-char chunks + patent claims (~12.5k tokens) are never left-truncated
-            num_thread=16,    # Prevent 128-thread dual-socket NUMA thrashing on DGX EPYC CPUs
-        )
-        # Bind the Pydantic schema so every call returns a validated model instance
-        self.structured_llm = base_llm.with_structured_output(FinalOutputSchema)
+    def __init__(
+        self,
+        model_name: Optional[str] = None,
+        use_dgx: bool = True,
+    ) -> None:
+        self.use_dgx = use_dgx and bool(cfg.DGX_API_KEY)
+        if self.use_dgx:
+            self.model_name = model_name or cfg.DGX_GENERATOR_MODEL
+            logger.info(
+                f"Initializing GenerationPipeline (DGX Proxy) | model='{self.model_name}' | base='{cfg.DGX_API_BASE}'"
+            )
+            extra_body = (
+                {"chat_template_kwargs": {"enable_thinking": False}}
+                if "qwen3" in self.model_name.lower()
+                else None
+            )
+            self.base_llm = build_dgx_chat_model(
+                model_name=self.model_name,
+                temperature=0.0,
+                timeout=240.0,
+                max_tokens=4096,
+                extra_body=extra_body,
+            )
+            self.structured_llm = self.base_llm.with_structured_output(
+                FinalOutputSchema,
+                method="json_schema",
+            )
+        else:
+            self.model_name = model_name or cfg.GENERATOR_MODEL
+            logger.info(
+                f"Initializing GenerationPipeline (Ollama) | model='{self.model_name}' | host='{cfg.OLLAMA_HOST}'"
+            )
+            self.base_llm = ChatOllama(
+                model=self.model_name,
+                base_url=cfg.OLLAMA_HOST,
+                temperature=0.0,
+                num_ctx=16384,
+                num_thread=16,
+            )
+            self.structured_llm = self.base_llm.with_structured_output(FinalOutputSchema)
 
     def generate(
         self,
@@ -47,34 +78,46 @@ class GenerationPipeline:
     ) -> FinalOutputSchema:
         """
         Builds the grounded prompt and invokes the structured LLM.
-
-        Args:
-            query:          User's research question.
-            context_chunks: Retrieved chunks from the Retriever.
-
-        Returns:
-            A validated FinalOutputSchema Pydantic instance.
         """
         prompt = build_extraction_prompt(query=query, context_chunks=context_chunks)
-        logger.info("Invoking LLM for structured extraction...")
-        logger.debug(f"Prompt (first 300 chars):\n{prompt[:300]}...")
+        logger.info(f"Invoking LLM ({self.model_name}) for structured extraction...")
 
         callbacks = []
         if cfg.ENABLE_OPIK:
             try:
-                # Initialize Opik tracer for LangChain
                 from opik.integrations.langchain import OpikTracer
-                opik_tracer = OpikTracer()
-                callbacks.append(opik_tracer)
+
+                callbacks.append(OpikTracer())
                 logger.debug("Opik tracing enabled for this generation step.")
             except ImportError:
                 logger.warning("Opik is enabled but not installed. Run 'pip install opik'.")
 
-        # Pass the tracer into the callbacks config
-        result: FinalOutputSchema = self.structured_llm.invoke(
-            prompt, 
-            config={"callbacks": callbacks}
-        )
+        invoke_cfg = {"callbacks": callbacks} if callbacks else {}
 
-        logger.info("LLM extraction complete.")
-        return result
+        try:
+            result = self.structured_llm.invoke(prompt, config=invoke_cfg)
+            if not isinstance(result, FinalOutputSchema):
+                result = FinalOutputSchema.model_validate(result)
+            logger.info("LLM extraction complete.")
+            return result
+        except Exception as exc:
+            if not self.use_dgx:
+                raise
+            logger.warning(
+                f"json_schema structured output failed ({exc}); falling back to prompt-guided JSON..."
+            )
+            schema_hint = (
+                "\n\nOUTPUT FORMAT REQUIREMENT:\n"
+                "Respond with ONLY a single valid JSON object matching this exact JSON Schema "
+                "(no markdown fences, no commentary outside the JSON):\n"
+                f"{json.dumps(FinalOutputSchema.model_json_schema(), indent=2)}\n"
+            )
+            raw_msg = self.base_llm.invoke(prompt + schema_hint, config=invoke_cfg)
+            raw = _strip_markdown_fences(str(raw_msg.content))
+            try:
+                return FinalOutputSchema.model_validate_json(raw)
+            except Exception:
+                match = re.search(r"\{.*\}", raw, re.DOTALL)
+                if match:
+                    return FinalOutputSchema.model_validate_json(match.group(0))
+                raise

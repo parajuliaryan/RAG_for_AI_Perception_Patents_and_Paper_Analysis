@@ -32,8 +32,23 @@ for _dir in [RAW_ARXIV_DIR, RAW_PATENTS_DIR, RAW_PDF_DIR, PROCESSED_DIR, EXTRACT
 # OLLAMA_HOST: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 # LLM_MODEL: str = "llama3"
 
-# UNI GPU MODEL CONFIG (Through SSH Tunnel):
+# UNI GPU MODEL CONFIG (Through SSH Tunnel — Legacy Exp 1–9):
 OLLAMA_HOST: str = "http://host.docker.internal:14829"
+LOCAL_OLLAMA_HOST: str = os.getenv("LOCAL_OLLAMA_HOST", "http://host.docker.internal:11434")
+LOCAL_EMBED_MODEL: str = os.getenv("LOCAL_EMBED_MODEL", "nomic-embed-text:latest")
+
+# TH OWL Official DGX LLM Proxy (OpenAI-compatible)
+DGX_API_BASE: str = os.getenv("DGX_API_BASE", "https://llm-proxy-dgx.skim.th-owl.de/v1")
+DGX_API_KEY: str = os.getenv("DGX_API_KEY", "").strip()
+EMBEDDER_RERANKER_API_KEY: str = os.getenv("EMBEDDER_RERANKER_API_KEY", "").strip()
+DGX_GENERATOR_MODEL: str = os.getenv("DGX_GENERATOR_MODEL", "Qwen/Qwen3.8-27B")
+DGX_JUDGE_MODEL: str = os.getenv("DGX_JUDGE_MODEL", "google/gemma-4-26B-A4B-it")
+DGX_EMBED_MODEL: str = os.getenv("DGX_EMBED_MODEL", "Qwen/embedding-8b")
+DGX_RERANK_MODEL: str = os.getenv("DGX_RERANK_MODEL", "Qwen/reranker-8b")
+VECTOR_STORE_EXP10_DIR = DATA_DIR / "vector_store_exp10"
+# Conservative safety margins under the proxy's observed 10 RPM user limit / 60,000 TPM
+DGX_RPM_LIMIT: int = int(os.getenv("DGX_RPM_LIMIT", "9"))
+DGX_TPM_LIMIT: int = int(os.getenv("DGX_TPM_LIMIT", "48000"))
 
 # --- Cross-Evaluation Setup ---
 # Experiment 1: Llama generates, Qwen judges.
