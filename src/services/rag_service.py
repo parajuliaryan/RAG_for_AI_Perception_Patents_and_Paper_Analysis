@@ -41,10 +41,12 @@ class RAGService:
         self,
         use_dgx: bool = True,
         vector_store_dir: Optional[str] = None,
+        collection_name: Optional[str] = None,
     ) -> None:
         logger.info("Initializing RAGService...")
 
         self.use_dgx = use_dgx and bool(cfg.DGX_API_KEY) and bool(cfg.EMBEDDER_RERANKER_API_KEY)
+        self.active_collection_name = collection_name or cfg.COLLECTION_NAME
         self.scraper = ArxivScraper()
         self.standardizer = DocumentStandardizer()
         self.chunker = StructuralChunker(
@@ -67,7 +69,7 @@ class RAGService:
 
         self.vector_store = ChromaStore(
             embedder=self.embedder,
-            collection_name=cfg.COLLECTION_NAME,
+            collection_name=self.active_collection_name,
             persist_dir=self.active_vector_store_dir,
         )
         self.retriever = Retriever(vector_store=self.vector_store)

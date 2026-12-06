@@ -316,7 +316,7 @@ class DGXOpikJudgeModel(OpikBaseModel):
             model_name=model_name,
             temperature=temperature,
             timeout=timeout,
-            max_tokens=2048,
+            max_tokens=4096,
         )
 
     def _detect_schema(
@@ -367,8 +367,20 @@ class DGXOpikJudgeModel(OpikBaseModel):
                     # Extract first JSON object substring if surrounded by prose
                     match = re.search(r"\{.*\}", raw, re.DOTALL)
                     if match:
-                        parsed = schema.model_validate_json(match.group(0))
-                        return parsed.model_dump_json()
+                        try:
+                            parsed = schema.model_validate_json(match.group(0))
+                            return parsed.model_dump_json()
+                        except Exception:
+                            # Handle unescaped inner quotes in Gemma-4 GEval JSON fallback
+                            if schema is _GEvalFallbackSchema or "geval" in getattr(schema, "__name__", "").lower():
+                                m_score = re.search(r'"score"\s*:\s*(\d+(?:\.\d+)?)', match.group(0))
+                                m_reason = re.search(r'"reason"\s*:\s*"(.*)"\s*\}', match.group(0), re.DOTALL)
+                                if m_score:
+                                    parsed = _GEvalFallbackSchema(
+                                        score=float(m_score.group(1)),
+                                        reason=(m_reason.group(1).strip() if m_reason else raw[:500]),
+                                    )
+                                    return parsed.model_dump_json()
                     return raw
 
         response = self._llm.invoke(payload)

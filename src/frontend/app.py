@@ -2,22 +2,42 @@
 Streamlit frontend for the AI Perception RAG Pipeline.
 
 Responsibility: Read-only query interface and structured JSON output display.
-Connected strictly to the manually curated 22-document benchmark vector store
-(`data/vector_store_exp10`, embedded with `Qwen/embedding-8b`), completely
-isolated from the automated API ingestion test store (`data/automated_ingestion_test/`).
+Supports switching cleanly between two strictly isolated vector stores so
+manually curated benchmark documents and automated live-scraped documents
+are NEVER mixed:
+  1. Manually Curated Benchmark Corpus (`data/vector_store_exp10`, collection `ai_perception_docs`)
+  2. Automated Live-Scraped Corpus (`data/automated_ingestion_test/vector_store`, collection `automated_ingestion_test_docs`)
 """
 
 import streamlit as st
 import src.config as cfg
 from src.services.rag_service import RAGService
 
+ENVIRONMENTS = {
+    "Manually Curated Corpus (22 Benchmark Docs)": {
+        "vector_store_dir": str(cfg.VECTOR_STORE_EXP10_DIR),
+        "collection_name": cfg.COLLECTION_NAME,
+        "patent_source_tag": "patent",
+        "badge": "Manually Curated Benchmark DB (`vector_store_exp10`)",
+        "description": "22 hand-curated documents (11 papers, 11 patents) — isolated from live API scraping.",
+    },
+    "Automated Live-Scraped Corpus (arXiv + EPO/Google Patents)": {
+        "vector_store_dir": str(cfg.DATA_DIR / "automated_ingestion_test" / "vector_store"),
+        "collection_name": "automated_ingestion_test_docs",
+        "patent_source_tag": "epo_ops",
+        "badge": "Automated Live-Scraped DB (`automated_ingestion_test/vector_store`)",
+        "description": "Fresh unseen documents scraped live via ArxivScraper & PatentScraper — isolated from manual benchmark.",
+    },
+}
+
 
 @st.cache_resource
-def get_rag_service() -> RAGService:
-    """Load the DGX-backed RAG service connected strictly to the manually curated benchmark DB."""
+def get_rag_service(vector_store_dir: str, collection_name: str) -> RAGService:
+    """Loads an isolated DGX-backed RAGService instance bound to one specific ChromaDB store."""
     return RAGService(
         use_dgx=True,
-        vector_store_dir=str(cfg.VECTOR_STORE_EXP10_DIR),
+        vector_store_dir=vector_store_dir,
+        collection_name=collection_name,
     )
 
 
@@ -28,41 +48,49 @@ class RAGDashboard:
             page_icon="🔬",
             layout="centered",
         )
-        self.service = get_rag_service()
-
-    def _db_is_empty(self) -> bool:
-        return self.service.get_db_count() == 0
 
     def render(self):
         # ── Header ──────────────────────────────────────────────────────────
         st.title("🔬 AI Perception RAG — Structured Extraction")
         st.caption(
-            "Enter a technical research question. The system retrieves relevant chunks "
-            "from the manually curated benchmark corpus and extracts a validated JSON analysis."
+            "Enter a technical research question. Select which isolated knowledge base to query "
+            "and extract a validated Pydantic JSON analysis."
         )
+
+        # ── Environment Switcher (Strictly Isolated DBs) ────────────────────
+        selected_env_name = st.radio(
+            "Active Knowledge Base (Strictly Isolated)",
+            options=list(ENVIRONMENTS.keys()),
+            index=0,
+            horizontal=True,
+            help="Switch between the manually curated 22-document benchmark DB and the isolated automated live-scraped DB.",
+        )
+        env_cfg = ENVIRONMENTS[selected_env_name]
+        service = get_rag_service(
+            vector_store_dir=env_cfg["vector_store_dir"],
+            collection_name=env_cfg["collection_name"],
+        )
+
         st.divider()
 
-        # ── Empty DB warning ─────────────────────────────────────────────────
-        if self._db_is_empty():
+        # ── Empty DB check ──────────────────────────────────────────────────
+        db_count = service.get_db_count()
+        if db_count == 0:
             st.warning(
-                "⚠️ The manually curated vector store (`data/vector_store_exp10`) is empty. "
-                "Run indexing via the CLI first:\n\n"
-                "```bash\n"
-                "docker exec rag-app python -m src.evaluation.run_exp10a --step index\n"
-                "```",
+                f"⚠️ **{env_cfg['badge']}** is currently empty.\n\n"
+                "Run ingestion for this environment first via CLI.",
                 icon="⚠️",
             )
             return
 
-        db_count = self.service.get_db_count()
         st.caption(
-            f"🗄️ **Manually Curated Corpus (`vector_store_exp10`)**: **{db_count}** structural chunks "
-            f"(22 docs: 11 papers, 11 patents — isolated from automated ingestion DB)  \n"
-            f"⚙️ **Models:** `{self.service.active_embed_model}` (Embedder) · "
-            f"`{self.service.active_gen_model}` (Generator via TH OWL DGX Proxy)"
+            f"🗄️ **{env_cfg['badge']}**: **{db_count}** structural chunks indexed  \n"
+            f"🔒 {env_cfg['description']}  \n"
+            f"⚙️ **Models:** `{service.active_embed_model}` (Embedder) · "
+            f"`{service.active_gen_model}` (Generator via TH OWL DGX Proxy)"
         )
 
-        # ── Query input ──────────────────────────────────────────────────────
+        # ── Query input ─────────────────────────────────────────────────────
         query = st.text_area(
             label="Research Question",
             placeholder="e.g. How are co-simulation environments like IPG CarMaker modeling FMCW radar raw signal processing and RF frontend impairments for virtual testing?",
@@ -76,7 +104,7 @@ class RAGDashboard:
                 "Filter by Source",
                 options=["All Documents", "Academic Papers Only", "Patents Only"],
                 index=0,
-                help="Constrain retrieval to academic papers or commercial patents.",
+                help="Constrain retrieval to academic papers or commercial patents within the active knowledge base.",
             )
 
         with col_right:
@@ -96,16 +124,16 @@ class RAGDashboard:
             disabled=not query.strip(),
         )
 
-        # ── Results ──────────────────────────────────────────────────────────
+        # ── Results ─────────────────────────────────────────────────────────
         if run and query.strip():
             where_filter = None
             if source_filter == "Academic Papers Only":
                 where_filter = {"source": "arxiv"}
             elif source_filter == "Patents Only":
-                where_filter = {"source": "patent"}
+                where_filter = {"source": env_cfg["patent_source_tag"]}
 
-            with st.spinner("Retrieving context and running structured LLM extraction..."):
-                result = self.service.analyze_query(
+            with st.spinner(f"Retrieving from {env_cfg['badge']} and running structured LLM extraction..."):
+                result = service.analyze_query(
                     query=query.strip(),
                     top_k=int(top_k),
                     where_filter=where_filter,
